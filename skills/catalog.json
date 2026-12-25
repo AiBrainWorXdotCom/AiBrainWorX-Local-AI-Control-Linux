@@ -18,6 +18,33 @@
     "id": "awx-blender-inspection"
   },
   {
+    "name": "awx-local-video-h3",
+    "kind": "Bundled original",
+    "license": "MIT",
+    "path": "awx-local-video-h3/SKILL.md",
+    "url": "",
+    "review": "Original AiBrainWorX workflow for local MiniMax H3 / Wan 2.2 / LTX-2.5 video and dual-GPU VRAM handoff. Does not install runtimes or weights.",
+    "id": "awx-local-video-h3"
+  },
+  {
+    "name": "awx-showcase-video",
+    "kind": "Bundled original",
+    "license": "MIT",
+    "path": "awx-showcase-video/SKILL.md",
+    "url": "",
+    "review": "Original AiBrainWorX workflow for building 1080p Kokoro-82M sci-fi showcase videos, synced SRTs, and YouTube A/B thumbnails. Does not install runtimes or weights.",
+    "id": "awx-showcase-video"
+  },
+  {
+    "name": "awx-noca-computer-agent",
+    "kind": "Bundled original",
+    "license": "MIT",
+    "path": "awx-noca-computer-agent/SKILL.md",
+    "url": "",
+    "review": "Original AiBrainWorX workflow for model-agnostic NOCA native desktop control preconfigured with Unreal Engine and Blender MCP bridges. Does not install runtimes or weights.",
+    "id": "awx-noca-computer-agent"
+  },
+  {
     "name": "awx-model-dataset-review",
     "kind": "Bundled original",
     "license": "MIT",

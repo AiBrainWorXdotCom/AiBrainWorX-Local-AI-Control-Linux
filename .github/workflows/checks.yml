@@ -15,12 +15,13 @@ jobs:
           python-version: '3.12'
       - name: Public-file privacy guard
         run: python3 -B tests/check_public_files.py
-      - name: Native host, ownership and shared runtime tests
+      - name: Native host, workstation, installer and lifecycle tests
         run: bash Setup.sh
-      - name: JavaScript syntax
-        run: node --check web/app.js
+      - name: JavaScript syntax (classic + v0.5.0 Web UI)
+        run: |
+          node --check web/app.js
+          python3 -B -c "import pathlib, re, subprocess, tempfile; html = pathlib.Path('app/web/index.html').read_text(encoding='utf-8'); m = re.findall(r'<script>(.*?)</script>', html, re.S); p = pathlib.Path(tempfile.gettempdir()) / 'awx_webui_check.js'; p.write_text('\n'.join(m), encoding='utf-8'); raise SystemExit(subprocess.run(['node', '--check', str(p)]).returncode)"
       - name: Unreal inspection bridge contracts
         run: python3 -B bridge/test_unreal_mcp.py
-
       - name: Activity frontend contracts
         run: node tests/test_activity_frontend.cjs

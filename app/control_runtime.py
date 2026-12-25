@@ -21,6 +21,8 @@ import backend_budget
 import guarded_stream
 import session_gateway
 import plugin_host
+import opencode_integration
+import h3_coordinator
 from context_policy import BudgetError, can_continue, fit_request
 
 MAX_BODY = 8 * 1024 * 1024
@@ -128,7 +130,7 @@ def make_server(config, port=8082, upstream_port=None):
                     # Counting occurs AFTER profile instructions, project memory and
                     # reasoning settings have been applied. Tokenizers never run inference.
                     strict = selected['backend'] == 'strata' and bool(config.get('StrataRoot'))
-                    strict = strict or (selected['backend'] == 'compatible' and route == '/v1/chat/completions')
+                    strict = strict or (selected['backend'] in ('compatible', 'llamacpp') and route == '/v1/chat/completions')
                     backend = backend_budget.Backend(selected, upstream_port, config, route)
                     if strict:
                         request, chat_session = session_gateway.prepare(config, profile, selected, request, route, backend, enrich)
@@ -162,14 +164,44 @@ def make_server(config, port=8082, upstream_port=None):
                         ctx, prompt_count = backend.preflight(request)
                         request, _ = fit_request(request, prompt_tokens=prompt_count, server_context=ctx,
                                                  profile_limit=profile['maxOutputTokens'], context_ceiling=selected['contextWindow'])
+                    request = backends.prepare_reasoning_payload(selected['baseUrl'], selected['modelId'], request)
                     body = json.dumps(request, ensure_ascii=False).encode('utf-8')
-                connection = HTTPConnection('127.0.0.1', upstream_port or target_url.port, timeout=600 if post else 3)
-                headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS | {'host', 'origin', 'accept-encoding','authorization','cookie'}}
-                headers.update(backends.headers(selected))
-                headers['Accept-Encoding'] = 'identity'
+                base_headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS | {'host', 'origin', 'accept-encoding','authorization','cookie'}}
+                base_headers.update(backends.headers(selected))
+                base_headers['Accept-Encoding'] = 'identity'
                 target = route + ('?' + parsed.query if parsed.query else '')
-                connection.request('POST' if post else 'GET', target, body, headers)
-                upstream = connection.getresponse()
+                attempt_req = request if post else None
+                attempt_body = body
+                for attempt in range(3):
+                    connection = HTTPConnection('127.0.0.1', upstream_port or target_url.port, timeout=600 if post else 3)
+                    req_headers = dict(base_headers)
+                    if post and attempt_body is not None:
+                        req_headers['Content-Length'] = str(len(attempt_body))
+                    connection.request('POST' if post else 'GET', target, attempt_body, req_headers)
+                    upstream = connection.getresponse()
+                    if (post and upstream.status in (400, 422, 500) and attempt < 2
+                            and attempt_req and backends.get_payload_reasoning_effort(attempt_req)):
+                        err_raw = upstream.read(16384)
+                        err_txt = err_raw.decode('utf-8', 'replace')
+                        fixed = backends.recover_reasoning_payload(selected['baseUrl'], selected['modelId'], attempt_req, err_txt)
+                        if fixed is not None:
+                            connection.close()
+                            connection = None
+                            attempt_req = fixed
+                            attempt_body = json.dumps(attempt_req, ensure_ascii=False).encode('utf-8')
+                            continue
+                        self.send_response(upstream.status)
+                        response_started = True
+                        for key, value in upstream.getheaders():
+                            if key.lower() not in HOP_HEADERS:
+                                self.send_header(key, value)
+                        self.send_header('Content-Length', str(len(err_raw)))
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                        self.close_connection = True
+                        self.wfile.write(err_raw)
+                        return
+                    break
                 self.send_response(upstream.status)
                 response_started = True
                 for key, value in upstream.getheaders():
@@ -236,17 +268,22 @@ def make_server(config, port=8082, upstream_port=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['state', 'save', 'select', 'prepare', 'diagnose', 'serve','models','model-status','memory-list','memory-save','memory-archive','memory-preview','handoff','updates','track-update-source','plugins','plugin-approve','chat','training-preflight','training-start','training-status','training-stop','training-latest'])
+    parser.add_argument('action', choices=['state', 'save', 'select', 'prepare', 'diagnose', 'serve','models','model-status','backend-spec','opencode-status','opencode-sync','h3-status','h3-free','gpu-handoff','memory-list','memory-save','memory-archive','memory-preview','handoff','updates','track-update-source','plugins','plugin-approve','plugin-memory-policy','plugin-memory-policy-status','plugin-panels','plugin-remove','plugin-archives','plugin-restore','chat','training-preflight','training-start','training-status','training-stop','training-latest'])
     parser.add_argument('--config', required=True)
     args = parser.parse_args()
     try:
         config = core.load_config(args.config)
         if args.action == 'serve':
             core.ensure_state(config)
-            with make_server(config) as server:
+            # HELP-ISOLATION: a test install can use its own gateway port. The
+            # listener stays loopback-only; production defaults remain unchanged.
+            port = config.get('GatewayPort', 8082)
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError('Choose a valid private gateway port.')
+            with make_server(config, port=port) as server:
                 server.serve_forever()
             return
-        payload = json.loads(sys.stdin.buffer.read().decode('utf-8-sig') or '{}') if args.action in ('save', 'select','models','memory-list','memory-save','memory-archive','memory-preview','updates','track-update-source','plugin-approve','chat','training-preflight','training-start','training-status','training-stop','training-latest') else {}
+        payload = json.loads(sys.stdin.buffer.read().decode('utf-8-sig') or '{}') if args.action in ('save', 'select','models','backend-spec','opencode-sync','h3-status','h3-free','gpu-handoff','memory-list','memory-save','memory-archive','memory-preview','updates','track-update-source','plugin-approve','plugin-memory-policy','plugin-panels','plugin-remove','plugin-restore','chat','training-preflight','training-start','training-status','training-stop','training-latest') else {}
         profile = lambda: core.get_profile(core.ensure_state(config))
         if args.action=='chat':
             chosen=core.get_profile(core.ensure_state(config),payload.get('profileId'))
@@ -264,15 +301,30 @@ def main():
                       'select': lambda: core.select_profile(config, payload), 'prepare': lambda: core.prepare_clients(config),
                       'diagnose': lambda: core.diagnose(config),'models':lambda:backends.discover(config,payload),
                       'model-status':lambda:backends.status(config,profile()),
+                      'backend-spec':lambda:backends.launch_spec(config,profile()['model'],validate_files=bool(payload.get('validateFiles',True))),
+                      'opencode-status':lambda:opencode_integration.inspect(config),
+                      'opencode-sync':lambda:opencode_integration.sync(config,profile(),payload),
+                      'h3-status':lambda:h3_coordinator.status(config,profile(),include_gpus=bool(payload.get('includeGpus',True))),
+                      'h3-free':lambda:h3_coordinator.free_vram(config,payload.get('port')),
+                      'gpu-handoff':lambda:h3_coordinator.handoff_check(config,payload.get('target','llm'),profile(),free_idle=bool(payload.get('freeIdle',False))),
                       'memory-list':lambda:dict(items=memory.items(config,profile(),payload.get('query',''),payload.get('archived',False))),
                       'memory-save':lambda:memory.save(config,profile(),payload),
                       'memory-archive':lambda:memory.archive(config,profile(),payload),
                       'memory-preview':lambda:memory.recall(config,{**profile(),'useMemory':True},payload.get('query',''),policy=plugin_host.memory_policy(config)),
                       'handoff':lambda:memory.handoff(config,profile()),
-                      'updates':lambda:update_center.check(config,core.VERSION,payload.get('includePrereleases',True)),
+                      'updates':lambda:update_center.check(config,core.VERSION,payload.get('includePrereleases',True),
+                          progress=update_center.progress_writer(config,payload['progressId']) if payload.get('progressId') else None),
                       'track-update-source':lambda:update_center.save_model_source(config,payload)}
         operations['plugins']=lambda:dict(apiVersion=plugin_host.API_VERSION,items=plugin_host.inventory(config))
         operations['plugin-approve']=lambda:plugin_host.approve(config,payload)
+        operations['plugin-memory-policy']=lambda:plugin_host.set_memory_policy(config,payload)
+        operations['plugin-memory-policy-status']=lambda:dict(level=plugin_host.memory_policy(config))
+        # HELP-PLUGINS: panel hooks are opt-in trusted local code, separate from
+        # inference. They receive no chat, workspace path or project name.
+        operations['plugin-panels']=lambda:plugin_host.panels(config,payload)
+        operations['plugin-remove']=lambda:plugin_host.remove(config,payload)
+        operations['plugin-archives']=lambda:plugin_host.archives(config)
+        operations['plugin-restore']=lambda:plugin_host.restore(config,payload)
         print(json.dumps(operations[args.action](), ensure_ascii=True))
     except Exception as exc:
         # Known validation messages are actionable; filesystem/network exceptions

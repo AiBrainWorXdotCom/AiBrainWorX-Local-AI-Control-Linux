@@ -17,6 +17,8 @@ import uuid
 import model_backends as backends
 import project_memory
 import training_local
+import opencode_integration
+import h3_coordinator
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = (ROOT / 'VERSION').read_text(encoding='utf-8').strip()
@@ -53,7 +55,7 @@ def state_path(config):
 
 
 def data_identity(config):
-    return hashlib.sha256(os.path.normcase(str(Path(config['StateRoot']).resolve())).encode()).hexdigest()[:24]
+    return hashlib.sha256(str(Path(config['StateRoot']).resolve()).casefold().encode()).hexdigest()[:24]
 
 
 @contextmanager
@@ -100,7 +102,7 @@ def default_profile(config):
                 enginePython=config.get('EnginePython', ''), unrealProjectName=config.get('UnrealProjectName', ''),
                 preset='general', useInstructions=False, instructions=presets()[0]['text'],
                 overrideSampling=False, temperature=.7, topP=.9, maxOutputTokens=4096,
-                model=backends.default_model(config), useMemory=False, autoContinue=True, useAndroid=False, useBlender=False,
+                model=backends.default_model(config), useMemory=False, autoContinue=True, useAndroid=False, useBlender=False, useNoca=False,
                 allowTraining=False, training=dict(training_local.DEFAULTS))
 
 
@@ -119,6 +121,7 @@ def ensure_state(config):
         profile.setdefault('autoContinue', True)
         profile.setdefault('useAndroid', False)
         profile.setdefault('useBlender', False)
+        profile.setdefault('useNoca', False)
         profile.setdefault('allowTraining', False)
         profile.setdefault('training',dict(training_local.DEFAULTS))
     return state
@@ -142,7 +145,7 @@ def port_open(port):
         return False
 
 
-def validate_profile(value, config=None):
+def validate_profile(value, config=None, previous=None):
     value = deepcopy(value)
     if not PROFILE_ID.fullmatch(str(value.get('id', ''))):
         raise ValueError('Invalid profile identifier.')
@@ -150,23 +153,26 @@ def validate_profile(value, config=None):
     if not name or len(name) > 64 or any(ord(c) < 32 for c in name):
         raise ValueError('Use a profile name with 1–64 printable characters.')
     value['name'] = name
+    unchanged_engine = bool(previous and value.get('enginePython', '') == previous.get('enginePython', ''))
     for field in ('workspaceRoot', 'enginePython'):
         path = value.get(field, '')
         if not isinstance(path, str) or any(c in path for c in ('\x00', '\r', '\n', '"')):
             raise ValueError('Choose a valid folder.')
-        if field == 'workspaceRoot' or path:
+        if field == 'workspaceRoot' or (path and not unchanged_engine):
             if not Path(path).is_absolute() or not Path(path).is_dir():
                 raise ValueError('Choose an existing folder on this PC.')
             value[field] = str(Path(path).resolve())
-    if value['enginePython'] and not (Path(value['enginePython']) / 'remote_execution.py').is_file():
+        elif path and Path(path).is_absolute() and Path(path).is_dir():
+            value[field] = str(Path(path).resolve())
+    if value['enginePython'] and not unchanged_engine and not (Path(value['enginePython']) / 'remote_execution.py').is_file():
         raise ValueError('The engine Python folder must contain remote_execution.py.')
     projects = list(Path(value['workspaceRoot']).glob('*.uproject'))
     value['unrealProjectName'] = projects[0].stem if len(projects) == 1 else ''
     value.setdefault('useAndroid',False)
     value.setdefault('autoContinue',True)
-    value.setdefault('useBlender',False);value.setdefault('allowTraining',False)
+    value.setdefault('useBlender',False);value.setdefault('useNoca',False);value.setdefault('allowTraining',False)
     value['training']=training_local.validate_settings(value.get('training',{}))
-    for field in ('useInstructions', 'overrideSampling', 'useMemory', 'autoContinue', 'useAndroid','useBlender','allowTraining'):
+    for field in ('useInstructions', 'overrideSampling', 'useMemory', 'autoContinue', 'useAndroid','useBlender','useNoca','allowTraining'):
         if type(value.get(field)) is not bool:
             raise ValueError('Invalid checkbox value.')
     text = value.get('instructions', '')
@@ -197,17 +203,17 @@ def save_profile(config, payload):
         candidate = deepcopy(payload['profile'])
         if payload.get('saveAsNew'):
             candidate['id'] = uuid.uuid4().hex
-        candidate = validate_profile(candidate, config)
+        old = next((p for p in state['profiles'] if p['id'] == candidate.get('id')), None)
+        candidate = validate_profile(candidate, config, previous=old)
         if any(p['name'].casefold() == candidate['name'].casefold() and p['id'] != candidate['id'] for p in state['profiles']):
             raise ValueError('That profile name is already in use.')
-        old = next((p for p in state['profiles'] if p['id'] == candidate['id']), None)
-        if old and old['id'] == state['activeId'] and port_open(config.get('HarnessPort', 3080)) and any(old[k] != candidate[k] for k in ('workspaceRoot', 'enginePython', 'unrealProjectName', 'model')):
+        if old and old['id'] == state['activeId'] and port_open(3080) and any(old[k] != candidate[k] for k in ('workspaceRoot', 'enginePython', 'unrealProjectName', 'model')):
             raise ValueError('Stop Harness before changing the active project or model. Existing chats stay intact.')
         if old:
             state['profiles'][state['profiles'].index(old)] = candidate
         else:
             state['profiles'].append(candidate)
-            if not port_open(config.get('HarnessPort', 3080)):
+            if not port_open(3080):
                 state['activeId'] = candidate['id']
         state['revision'] += 1
         write_json(state_path(config).with_suffix('.bak'), ensure_state(config))
@@ -221,7 +227,7 @@ def select_profile(config, payload):
         state = ensure_state(config)
         identity = payload['id']
         get_profile(state, identity)
-        if identity != state['activeId'] and port_open(config.get('HarnessPort', 3080)):
+        if identity != state['activeId'] and port_open(3080):
             raise ValueError('Stop Harness before switching project profiles. Existing chats stay in their original home.')
         state['activeId'] = identity
         state['revision'] += 1
@@ -271,6 +277,47 @@ def model_id(config):
     return get_profile(ensure_state(config))['model']['modelId']
 
 
+def prepare_harness_manifest(target):
+    """Keep installed DSH bundles and profile metadata across launcher starts.
+
+    Harness owns this manifest too: its plugin manager records both package
+    dependencies and bundle names here. Refuse malformed data instead of
+    replacing a user's profile with a clean one.
+    """
+    path = Path(target) / 'package.json'
+    if path.exists():
+        try:
+            manifest = read_json(path)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ValueError('The Harness profile manifest is unreadable. Your existing file was not changed.') from exc
+        if not isinstance(manifest, dict):
+            raise ValueError('The Harness profile manifest must be an object. Your existing file was not changed.')
+    else:
+        manifest = {}
+
+    manifest.setdefault('name', 'aibrainworx-profile')
+    manifest.setdefault('private', True)
+    dependencies = manifest.setdefault('dependencies', {})
+    dsh = manifest.setdefault('dsh', {})
+    if (not isinstance(dependencies, dict) or
+            any(not isinstance(key, str) or not isinstance(value, str) for key, value in dependencies.items()) or
+            not isinstance(dsh, dict)):
+        raise ValueError('The Harness profile dependencies or configuration are invalid. Your existing file was not changed.')
+    profile = dsh.setdefault('profile', {})
+    if not isinstance(profile, dict):
+        raise ValueError('The Harness profile configuration is invalid. Your existing file was not changed.')
+    bundles = profile.setdefault('bundles', [])
+    if not isinstance(bundles, list) or any(not isinstance(item, str) for item in bundles):
+        raise ValueError('The Harness profile bundles are invalid. Your existing file was not changed.')
+    base, web = '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'
+    if base not in bundles:
+        bundles.insert(0, base)
+    if web not in bundles:
+        bundles.insert(bundles.index(base) + 1, web)
+    write_json(path, manifest)
+    return manifest
+
+
 def prepare_clients(config):
     profile = get_profile(ensure_state(config))
     identity = profile['id']
@@ -281,7 +328,8 @@ def prepare_clients(config):
     endpoint = f"http://127.0.0.1:{config.get('GatewayPort',8082)}/profiles/{identity}/v1"
     harness = home / 'harness'
     target = harness / 'profiles/web'
-    write_json(target / 'package.json', {'name': 'aibrainworx-profile', 'private': True, 'dependencies': {}, 'dsh': {'profile': {'bundles': ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']}}})
+    harness_manifest = prepare_harness_manifest(target)
+    context_extension = 'billion-context' in harness_manifest['dsh']['profile']['bundles']
     bridge = ROOT / 'bridge/unreal_mcp.py'
     replacements = {'qwen3.8-flash-next-coder': model, 'http://127.0.0.1:8081/v1': endpoint,
                     'C:/AI/UnrealAssistant/unreal_mcp.py': bridge.as_posix(),
@@ -308,6 +356,7 @@ def prepare_clients(config):
             'args':[str(android_bridge)],'env':{'ANDROID_PROJECT_ROOT':profile['workspaceRoot']},'toolCallTimeoutMs':15000}})
     extra_bridges=[]
     if profile.get('useBlender'):extra_bridges.append(('blender_local',ROOT/'bridge/blender_mcp.py',{}))
+    if profile.get('useNoca'):extra_bridges.append(('noca_local',ROOT/'bridge/noca_mcp.py',{'AWX_CONFIG_PATH':config.get('_configPath',str(ROOT/'config.local.json'))}))
     extra_bridges.append(('awx_training',ROOT/'bridge/training_mcp.py',{'AWX_CONFIG':config.get('_configPath',str(ROOT/'config.local.json')),'AWX_PROFILE':identity}))
     for server_name,path,environment in extra_bridges:
         patch.append({'id':'mcp-'+server_name,'name':'@deepseek-ai/dsh-mcp-client','config':{'serverName':server_name,'transport':'stdio','command':config['PythonExecutable'],'args':[str(path)],'env':environment,'toolCallTimeoutMs':30000}})
@@ -323,8 +372,8 @@ def prepare_clients(config):
         entry['apply_patch_tool_type'] = None
     if not selected['reasoningEffort']:
         entry.update(supported_reasoning_levels=[], default_reasoning_level=None, supports_reasoning_effort_updates=False)
-    elif selected['reasoningEffort']=='xhigh':
-        entry['supported_reasoning_levels'].append(dict(effort='xhigh',description='Extended reasoning when the local model supports it'))
+    elif selected['reasoningEffort'] in ('xhigh', 'max'):
+        entry['supported_reasoning_levels'].append(dict(effort=selected['reasoningEffort'],description='Extended reasoning when the local model supports it'))
     write_json(codex / 'model-catalog.json', catalog)
     template = (ROOT / 'examples/dronekilla-local.config.toml').read_text(encoding='utf-8')
     if not (profile['unrealProjectName'] and profile['enginePython']):
@@ -346,7 +395,8 @@ def prepare_clients(config):
     (codex / 'aibrainworx-local.config.toml').write_text(template, encoding='utf-8')
     return dict(ProfileId=identity, HarnessHome=str(harness), CodexHome=str(codex), WorkspaceRoot=profile['workspaceRoot'],
                 EnginePython=profile['enginePython'], UnrealProjectName=profile['unrealProjectName'], GatewayURL=endpoint,
-                Model=selected)
+                Model=selected, HarnessBillionContext=context_extension,
+                HarnessContextSessionDir=str(home / 'billion-context' / 'sessions'))
 
 
 def fetch_json(url, timeout=2):
@@ -370,7 +420,11 @@ def diagnose(config):
             add(name, ok, 'Responding on loopback.' if ok else 'The service is still loading or belongs to another application.')
         except Exception:
             add(name, False, 'Start the model/settings service from the launcher.')
-    add('Harness', Path(config['HarnessEntry']).is_file(), 'Installed client entry checked.')
+    harness_entry = config.get('HarnessEntry', '')
+    if harness_entry:
+        add('Harness', Path(harness_entry).is_file(), 'Installed client entry checked.')
+    else:
+        checks.append(dict(name='Harness', status='Optional', detail='Not configured on this machine.'))
     optional = config.get('CodexEntry') or str(Path(config.get('CodexCommand', '')).parent.parent / '@openai/codex/bin/codex.js')
     add('Optional terminal client', Path(optional).is_file(), 'Run Setup if the optional client is missing.')
     if profile['unrealProjectName'] and profile['enginePython']:
@@ -386,4 +440,23 @@ def diagnose(config):
     if profile.get('useAndroid'):
         markers=any((Path(profile['workspaceRoot'])/name).is_file() for name in ('settings.gradle','settings.gradle.kts'))
         add('Android project',markers,'Read-only bridge enabled; Gradle settings found. Device and model execution are not validated.' if markers else 'Choose an Android Gradle project folder; bridge inspection remains bounded.')
+    try:
+        oc = opencode_integration.inspect(config)
+        if oc['installed']:
+            detail = f"Config ready ({len(oc['providerIds'])} provider(s), {len(oc['mcpServers'])} MCP server(s)" + (', h3-local registered).' if oc['hasH3Mcp'] else ').')
+            add('OpenCode Desktop', oc['configExists'], detail if oc['configExists'] else 'Installed; use Sync OpenCode to register local providers.')
+        else:
+            checks.append(dict(name='OpenCode Desktop', status='Optional', detail='Not detected on this PC.'))
+    except ValueError as exc:
+        add('OpenCode Desktop', False, str(exc))
+    try:
+        h3 = h3_coordinator.status(config, profile, include_gpus=False)
+        if h3['conflict'] or h3['h3Busy']:
+            add('MiniMax H3 / GPU handoff', False, h3['detail'])
+        elif h3['h3Running'] or h3['basaltRunning']:
+            add('MiniMax H3 / GPU handoff', True, h3['detail'])
+        else:
+            checks.append(dict(name='MiniMax H3 / GPU handoff', status='Optional', detail=h3['detail']))
+    except Exception:
+        checks.append(dict(name='MiniMax H3 / GPU handoff', status='Optional', detail='Local H3 status unavailable.'))
     return dict(version=VERSION, checks=checks, note='No generation request was sent. The report excludes prompts, credentials and personal paths.')
