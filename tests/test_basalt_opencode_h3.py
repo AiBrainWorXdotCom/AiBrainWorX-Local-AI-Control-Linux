@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -42,11 +43,12 @@ class BasaltAndLlamaTests(unittest.TestCase):
         self.workspace.mkdir()
         self.basalt_bin = self.root / 'basalt' / 'bin'
         self.basalt_bin.mkdir(parents=True)
-        self.basalt_exe = self.basalt_bin / 'basalt.exe'
+        exe_ext = '.exe' if os.name == 'nt' else ''
+        self.basalt_exe = self.basalt_bin / f'basalt{exe_ext}'
         self.basalt_exe.write_bytes(b'stub')
         self.basalt_weights = self.root / 'qwen4.basalt'
         self.basalt_weights.write_bytes(b'stub')
-        self.llama_exe = self.root / 'llama-server.exe'
+        self.llama_exe = self.root / f'llama-server{exe_ext}'
         self.llama_exe.write_bytes(b'stub')
         self.gguf_weights = self.root / 'model.gguf'
         self.gguf_weights.write_bytes(b'stub')
