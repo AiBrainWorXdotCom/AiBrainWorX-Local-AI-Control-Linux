@@ -6,7 +6,7 @@ Made by **AiBrainWorX**. **[OpenSourceCoder.com](https://opensourcecoder.com/)**
 
 ![AiBrainWorX Tactical AI Workstation Web UI — Vibe Code with GPU Thermal Matrix, Universal Engine Monitor, and Live Telemetry](media/aibrainworx-webui-vibe-code.png)
 
-[Watch v0.5.0 Showcase on YouTube](https://youtu.be/sgES33RZDZM) · [Full Linux Guide](docs/linux.md) · [Web UI Workstation Guide](docs/web-ui-workstation.md) · [Changelog](CHANGELOG.md) · [Model Licenses](MODEL-LICENSES.md) · [Security](SECURITY.md)
+[Watch v0.5.0 Showcase on YouTube](https://youtu.be/sgES33RZDZM) · [Agent Install & Config Guide](INSTALL_FOR_AGENTS.md) · [Full Linux Guide](docs/linux.md) · [Web UI Workstation Guide](docs/web-ui-workstation.md) · [Changelog](CHANGELOG.md) · [Model Licenses](MODEL-LICENSES.md) · [Security](SECURITY.md)
 
 ## Watch the v0.5.0 Showcase Video
 

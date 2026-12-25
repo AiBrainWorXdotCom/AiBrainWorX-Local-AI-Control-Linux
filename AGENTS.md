@@ -1,5 +1,7 @@
 # Repository instructions
 
+For machine-adaptive Linux & WSL2 installation, hardware/GPU/RAM/mount probing, engine setup (`llama.cpp`, Basalt, Strata, Ollama, LM Studio, compatible APIs), `config.local.json` layout, headless SSH/systemd setup, and verification on any Linux machine, follow **[INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md)**.
+
 Keep setup paths, credentials, session logs, model weights and game assets out of
 Git. Actual installation paths belong in ignored `config.local.json`.
 
