@@ -1,3 +1,5 @@
+> **Edition note:** This repository contains the v0.5.0 Python Model Launcher edition, licensed under MIT. AiBrainWorX OpenSourceCoder is the newer Rust workstation developed separately. Features and measurements documented here apply to this edition and its stated test configuration.
+
 # AiBrainWorX Model Launcher — Linux
 
 Made by **AiBrainWorX**. **[OpenSourceCoder.com](https://opensourcecoder.com/)** is our website and developer hub for this launcher, model profiles, setup guides, and open-source projects. [AiBrainWorX.com](https://aibrainworx.com/) publishes our AI research, news, and hardware tests.
